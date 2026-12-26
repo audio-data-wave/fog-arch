@@ -1,3 +1,8 @@
+# Limit RAM usage while compiling the Rust services
+x-rust-build-args: &rust-build-args
+  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 2
+
 services:
   postgres:
     image: postgres:18
@@ -90,7 +95,9 @@ services:
 
   audio-gateway:
     image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/audio-gateway:latest
-    build: ./audio-gateway
+    build:
+      context: ./audio-gateway
+      args: *rust-build-args
     depends_on:
       redis:
         condition: service_healthy
@@ -117,7 +124,9 @@ services:
 
   core-backend:
     image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/core-backend:latest
-    build: ./core-backend
+    build:
+      context: ./core-backend
+      args: *rust-build-args
     depends_on:
       postgres:
         condition: service_healthy
@@ -139,7 +148,9 @@ services:
 
   audio-disk-saver:
     image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/audio-disk-saver:latest
-    build: ./audio-disk-saver
+    build:
+      context: ./audio-disk-saver
+      args: *rust-build-args
     depends_on:
       redis:
         condition: service_healthy
@@ -170,7 +181,7 @@ services:
       - db-net
       - s3-net
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:$${API_PORT}}/health/check || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:$${API_PORT}/health/check || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -178,7 +189,9 @@ services:
 
   hls-server:
     image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/hls-server:latest
-    build: ./hls-server
+    build:
+      context: ./hls-server
+      args: *rust-build-args
     depends_on:
       postgres:
         condition: service_healthy

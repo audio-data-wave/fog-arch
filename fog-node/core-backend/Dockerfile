@@ -1,5 +1,9 @@
 # STAGE 1: BASE (chef)
-FROM rust:1.94-bookworm AS chef
+FROM rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS chef
+
+# Values are set in docker-compose.yml (build.args)
+ARG CARGO_BUILD_JOBS
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 
 RUN cargo install cargo-chef
 
@@ -38,7 +42,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 
 # 5. RUNTIME (on glibc)
-FROM debian:bookworm-slim
+FROM debian:bookworm-20261218-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \
