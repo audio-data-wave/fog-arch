@@ -1,6 +1,6 @@
 # audio-disk-saver
 
-Stateful Kafka consumer that groups 1-second streamer audio chunks into 6-second HLS fMP4
+Stateful Redis Streams consumer that groups 1-second streamer audio chunks into 6-second HLS fMP4
 segments, stores them in S3, and indexes them in Postgres.
 
 ## Role in the Pipeline
@@ -9,7 +9,7 @@ Audio arrives from streamers as tiny 1-second WebM/Opus packets. Browsers cannot
 made of 1-second WebM files directly over HTTP Live Streaming (HLS), and fetching thousands of
 tiny files would overload storage and playback.
 
-`audio-disk-saver` sits between Kafka and storage to solve this:
+`audio-disk-saver` sits between Redis and storage to solve this:
 
 - **Batches tiny chunks into 6-second segments**: It collects six consecutive 1-second packets per
   stream into one 6-second window aligned to the wall clock.
@@ -19,19 +19,21 @@ tiny files would overload storage and playback.
 - **Keeps a searchable table of contents**: After uploading each segment to S3 object storage, it
   records the segment's timestamp, duration, and order in Postgres (`hls_segment`). The HLS server
   reads this table to build live and DVR playlists without scanning S3.
-- **Never loses or duplicates work on crash**: State lives in memory for speed, while Kafka acts as
+- **Never loses or duplicates work on crash**: State lives in memory for speed, while Redis acts as
   the safety net. If the service restarts, it reloads the last saved segment number from Postgres and
-  replays any unfinished audio windows from Kafka.
+  replays any unfinished audio windows from its pending (unacknowledged) Redis entries.
 
 ## How It Moves Data (and Why This Way)
 
 For each active audio stream (identified by `streamer_id`), `audio-disk-saver` keeps one open
 6-second window in memory:
 
-1. **Read from Kafka**: Consumes binary packets from `audio-streams` (partitioned by `streamer_id`,
-   so one instance always sees all chunks for a given stream in order).
+1. **Read from Redis**: Consumes the `audio-streams` Redis stream through a consumer group
+   (`XREADGROUP`): its own pending entries first, then new ones. Each entry has one `packet` field
+   holding the unmodified binary packet. A consumer group does not keep a `streamer_id` on one
+   consumer, so run a single instance per Redis stream.
 2. **Assign to a 6-second window**: Computes `window_start = floor(start_timestamp / 6) * 6`.
-   Using the packet's own timestamp instead of arrival time guarantees that replaying Kafka after a
+   Using the packet's own timestamp instead of arrival time guarantees that replaying entries after a
    crash always groups the exact same chunks together.
 3. **Close the window when ready**: A window closes and flushes when any of these happen:
    - Six consecutive chunks for that window have arrived (full 6-second segment).
@@ -48,11 +50,14 @@ For each active audio stream (identified by `streamer_id`), `audio-disk-saver` k
    2. Upload `stream-<UUID>/<segment_start>.m4s` to S3.
    3. Upsert the segment metadata row into Postgres `hls_segment` (preserving `media_seq` on
       replay).
-   4. Commit the Kafka offset only up to the oldest still-open window across all streams on that
-      partition.
+   4. Acknowledge (`XACK`) the entries of that window, all in one command.
+
+If a window fails to persist, its entries stay pending and are retried on the next start, as long as
+they have not been trimmed from the stream by then. Entries that can never be used (invalid, late or
+already trimmed) are logged and acknowledged.
 
 Because every S3 key and Postgres primary key `(stream_id, start_ts)` is derived from the packet
-timestamps, crashing between any two steps and replaying from Kafka simply overwrites the same
+timestamps, crashing between any two steps and replaying from Redis simply overwrites the same
 objects and rows cleanly.
 
 ## Endpoints
@@ -62,9 +67,14 @@ objects and rows cleanly.
 ## Configuration
 
 - `LISTEN_ADDR`: HTTP health-check bind address (default: `0.0.0.0:8081`).
-- `KAFKA_BROKERS`: Comma-separated Kafka bootstrap servers (default: `localhost:9092`).
-- `KAFKA_TOPIC`: Source Kafka topic (default: `audio-streams`).
-- `KAFKA_GROUP_ID`: Kafka consumer group ID (default: `audio-disk-saver`).
+- `REDIS_HOST`: Redis host (default: `localhost`).
+- `REDIS_PORT`: Redis port (default: `6379`).
+- `REDIS_PASSWORD`: Redis password (default: none).
+- `REDIS_DB`: Redis database number (default: `0`).
+- `REDIS_STREAM`: Source Redis stream (default: `audio-streams`).
+- `REDIS_GROUP`: Consumer group name (default: `audio-disk-saver`).
+- `REDIS_CONSUMER`: Consumer name within the group (default: `audio-disk-saver-1`). Must stay the
+  same across restarts, since pending entries are replayed per consumer name.
 - `DATABASE_URL`: Postgres connection string for `hls_segment` indexing.
 - `S3_ENDPOINT`: S3-compatible (RustFS) endpoint URL (default: `http://localhost:9000`).
 - `S3_BUCKET`: Target bucket for stream segments (default: `real-time-streams`).

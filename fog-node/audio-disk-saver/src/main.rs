@@ -1,5 +1,6 @@
 mod models;
 mod packet;
+mod redis_stream;
 mod remux;
 mod storage;
 mod window;
@@ -11,11 +12,6 @@ use std::{
 };
 
 use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
-use rdkafka::{
-    Message, TopicPartitionList,
-    config::ClientConfig,
-    consumer::{CommitMode, Consumer, StreamConsumer},
-};
 use sea_orm::Database;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -23,15 +19,19 @@ use std::sync::LazyLock;
 
 use crate::{
     packet::PacketHeader,
+    redis_stream::{Acker, EntryId, EntryPayload, RedisConfig, StreamEntry},
     remux::{OpusPacket, build_init_segment, build_media_segment, demux_webm_opus, total_duration_ms},
     storage::{S3Store, SegmentIndex, StreamSeqState},
     window::{ClosedWindow, WindowManager},
 };
 
 
-const DEFAULT_KAFKA_BROKERS: &str = "localhost:9092";
-const DEFAULT_KAFKA_TOPIC: &str = "audio-streams";
-const DEFAULT_KAFKA_GROUP_ID: &str = "audio-disk-saver";
+const DEFAULT_REDIS_HOST: &str = "localhost";
+const DEFAULT_REDIS_PORT: &str = "6379";
+const DEFAULT_REDIS_DB: &str = "0";
+const DEFAULT_REDIS_STREAM: &str = "audio-streams";
+const DEFAULT_REDIS_GROUP: &str = "audio-disk-saver";
+const DEFAULT_REDIS_CONSUMER: &str = "audio-disk-saver-1";
 const DEFAULT_S3_ENDPOINT: &str = "http://localhost:9000";
 const DEFAULT_S3_BUCKET: &str = "real-time-streams";
 const DEFAULT_S3_REGION: &str = "us-east-1";
@@ -50,9 +50,7 @@ pub static API_PORT: LazyLock<u16> = LazyLock::new(|| {
 
 
 struct Config {
-    kafka_brokers: String,
-    kafka_topic: String,
-    kafka_group_id: String,
+    redis: RedisConfig,
     database_url: String,
     s3_endpoint: String,
     s3_bucket: String,
@@ -70,12 +68,27 @@ impl Config {
             .unwrap_or(DEFAULT_IDLE_TIMEOUT_MS);
 
         Self {
-            kafka_brokers: std::env::var("KAFKA_BROKERS")
-                .unwrap_or_else(|_| DEFAULT_KAFKA_BROKERS.to_string()),
-            kafka_topic: std::env::var("KAFKA_TOPIC")
-                .unwrap_or_else(|_| DEFAULT_KAFKA_TOPIC.to_string()),
-            kafka_group_id: std::env::var("KAFKA_GROUP_ID")
-                .unwrap_or_else(|_| DEFAULT_KAFKA_GROUP_ID.to_string()),
+            redis: RedisConfig {
+                host: std::env::var("REDIS_HOST")
+                    .unwrap_or_else(|_| DEFAULT_REDIS_HOST.to_string()),
+                port: std::env::var("REDIS_PORT")
+                    .unwrap_or_else(|_| DEFAULT_REDIS_PORT.to_string())
+                    .parse()
+                    .expect("REDIS_PORT must be a valid port number"),
+                password: std::env::var("REDIS_PASSWORD")
+                    .ok()
+                    .filter(|p| !p.is_empty()),
+                db: std::env::var("REDIS_DB")
+                    .unwrap_or_else(|_| DEFAULT_REDIS_DB.to_string())
+                    .parse()
+                    .expect("REDIS_DB must be a valid database number"),
+                stream: std::env::var("REDIS_STREAM")
+                    .unwrap_or_else(|_| DEFAULT_REDIS_STREAM.to_string()),
+                group: std::env::var("REDIS_GROUP")
+                    .unwrap_or_else(|_| DEFAULT_REDIS_GROUP.to_string()),
+                consumer: std::env::var("REDIS_CONSUMER")
+                    .unwrap_or_else(|_| DEFAULT_REDIS_CONSUMER.to_string()),
+            },
             database_url: std::env::var("DATABASE_URL")
                 .expect("DATABASE_URL environment variable must be set"),
             s3_endpoint: std::env::var("S3_ENDPOINT")
@@ -98,7 +111,9 @@ struct PipelineState {
     index: SegmentIndex,
     stream_seqs: HashMap<Uuid, StreamSeqState>,
     uploaded_inits: HashSet<(Uuid, Uuid)>,
-    max_persisted_offsets: HashMap<i32, i64>,
+    acker: Acker,
+    /// Entries held in an open window, or in one that failed to persist.
+    unpersisted: HashSet<EntryId>,
 }
 
 impl PipelineState {
@@ -183,13 +198,6 @@ impl PipelineState {
             },
         );
 
-        for chunk in &window.chunks {
-            self.max_persisted_offsets
-                .entry(chunk.kafka_partition)
-                .and_modify(|m| *m = (*m).max(chunk.kafka_offset))
-                .or_insert(chunk.kafka_offset);
-        }
-
         info!(
             stream_id = %window.stream_id,
             start_ts = window.segment_start,
@@ -202,32 +210,62 @@ impl PipelineState {
         Ok(())
     }
 
-    fn commit_safe_offsets(
-        &self,
-        consumer: &StreamConsumer,
-        topic: &str,
-        window_mgr: &WindowManager,
-    ) {
-        let min_open = window_mgr.min_open_offsets();
-        let mut tpl = TopicPartitionList::new();
-        let mut has_entries = false;
+    /// Buffers or discards one stream entry and persists any windows it closed.
+    async fn handle_entry(&mut self, entry: StreamEntry, window_mgr: &mut WindowManager) {
+        let StreamEntry { id, payload } = entry;
+        let packet = match payload {
+            EntryPayload::Packet(packet) => packet,
+            EntryPayload::Trimmed => {
+                warn!(entry_id = %id, "pending entry was trimmed before it was persisted, audio lost");
+                self.acker.ack(vec![id]);
+                return;
+            }
+            EntryPayload::Malformed => {
+                warn!(entry_id = %id, "stream entry has no packet field");
+                self.acker.ack(vec![id]);
+                return;
+            }
+            EntryPayload::Redelivered => {
+                // Unpersisted entries must stay pending; the others only need a new ack.
+                if !self.unpersisted.contains(&id) {
+                    self.acker.ack(vec![id]);
+                }
+                return;
+            }
+        };
 
-        for (&partition, &max_persisted) in &self.max_persisted_offsets {
-            let safe_next = match min_open.get(&partition) {
-                Some(&open_off) => open_off.min(max_persisted + 1),
-                None => max_persisted + 1,
-            };
-            if let Err(err) = tpl.add_partition_offset(topic, partition, rdkafka::Offset::Offset(safe_next)) {
-                warn!(%err, partition, "failed to add partition offset to commit list");
+        let (header, webm_bytes) = match PacketHeader::parse(&packet) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(%err, entry_id = %id, "invalid packet header");
+                self.acker.ack(vec![id]);
+                return;
+            }
+        };
+
+        let outcome = window_mgr.ingest(header, webm_bytes.to_vec(), id, Instant::now());
+        if outcome.dropped_late {
+            warn!(stream_id = %header.streamer_id, seq = header.session_seq, "dropped late packet");
+            self.acker.ack(vec![id]);
+        } else {
+            self.unpersisted.insert(id);
+        }
+        self.persist_and_ack(outcome.closed).await;
+    }
+
+    /// Persists closed windows and acknowledges the entries of each one that succeeded. Entries of
+    /// a failed window stay pending in Redis and are replayed on the next start.
+    async fn persist_and_ack(&mut self, windows: Vec<ClosedWindow>) {
+        for window in windows {
+            let ids: Vec<EntryId> = window.chunks.iter().map(|c| c.entry_id).collect();
+            if let Err(err) = self.persist_window(window).await {
+                error!(%err, entries = ids.len(), "failed to persist window, entries stay pending");
                 continue;
             }
-            has_entries = true;
-        }
-
-        if has_entries {
-            if let Err(err) = consumer.commit(&tpl, CommitMode::Async) {
-                warn!(%err, "failed to commit kafka offsets");
+            for id in &ids {
+                self.unpersisted.remove(id);
             }
+            self.acker.ack(ids);
         }
     }
 }
@@ -257,16 +295,8 @@ async fn main() {
         .await
         .expect("failed to ensure S3 bucket exists");
 
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", &cfg.kafka_brokers)
-        .set("group.id", &cfg.kafka_group_id)
-        .set("enable.auto.commit", "false")
-        .set("auto.offset.reset", "earliest")
-        .create()
-        .expect("failed to create Kafka consumer");
-    consumer
-        .subscribe(&[&cfg.kafka_topic])
-        .expect("failed to subscribe to Kafka topic");
+    let mut entries = redis_stream::spawn_reader(&cfg.redis).expect("failed to start Redis reader");
+    let acker = Acker::spawn(&cfg.redis).expect("failed to start Redis acknowledgement task");
 
     let app = Router::new().route("/health/check", get(health_check));
     let addr = SocketAddr::from(([0, 0, 0, 0], *API_PORT));
@@ -279,9 +309,11 @@ async fn main() {
     });
 
     info!(
-        kafka_brokers = %cfg.kafka_brokers,
-        kafka_topic = %cfg.kafka_topic,
-        kafka_group_id = %cfg.kafka_group_id,
+        redis_host = %cfg.redis.host,
+        redis_port = cfg.redis.port,
+        redis_stream = %cfg.redis.stream,
+        redis_group = %cfg.redis.group,
+        redis_consumer = %cfg.redis.consumer,
         s3_bucket = %cfg.s3_bucket,
         "starting audio-disk-saver"
     );
@@ -292,74 +324,35 @@ async fn main() {
         index: SegmentIndex::new(db),
         stream_seqs: HashMap::new(),
         uploaded_inits: HashSet::new(),
-        max_persisted_offsets: HashMap::new(),
+        acker,
+        unpersisted: HashSet::new(),
     };
 
     let mut idle_tick = tokio::time::interval(IDLE_TICK_INTERVAL);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
-    loop {
+    let reader_stopped = loop {
         tokio::select! {
-            _ = &mut shutdown => {
-                info!("flushing open windows before shutdown");
-                for win in window_mgr.flush_all() {
-                    if let Err(err) = pipeline.persist_window(win).await {
-                        error!(%err, "failed to persist window on shutdown");
-                    }
-                }
-                pipeline.commit_safe_offsets(&consumer, &cfg.kafka_topic, &window_mgr);
-                break;
-            }
+            _ = &mut shutdown => break false,
             _ = idle_tick.tick() => {
                 let closed = window_mgr.flush_idle(Instant::now());
-                if !closed.is_empty() {
-                    for win in closed {
-                        if let Err(err) = pipeline.persist_window(win).await {
-                            error!(%err, "failed to persist idle window");
-                        }
-                    }
-                    pipeline.commit_safe_offsets(&consumer, &cfg.kafka_topic, &window_mgr);
-                }
+                pipeline.persist_and_ack(closed).await;
             }
-            msg_res = consumer.recv() => {
-                match msg_res {
-                    Err(err) => warn!(%err, "kafka receive error"),
-                    Ok(msg) => {
-                        let Some(payload) = msg.payload() else {
-                            warn!(partition = msg.partition(), offset = msg.offset(), "empty kafka message");
-                            continue;
-                        };
-                        let (header, webm_bytes) = match PacketHeader::parse(payload) {
-                            Ok(parsed) => parsed,
-                            Err(err) => {
-                                warn!(%err, partition = msg.partition(), offset = msg.offset(), "invalid packet header");
-                                continue;
-                            }
-                        };
-
-                        let outcome = window_mgr.ingest(
-                            header,
-                            webm_bytes.to_vec(),
-                            msg.partition(),
-                            msg.offset(),
-                            Instant::now(),
-                        );
-                        if outcome.dropped_late {
-                            warn!(stream_id = %header.streamer_id, seq = header.session_seq, "dropped late packet");
-                        }
-                        if !outcome.closed.is_empty() {
-                            for win in outcome.closed {
-                                if let Err(err) = pipeline.persist_window(win).await {
-                                    error!(%err, "failed to persist closed window");
-                                }
-                            }
-                            pipeline.commit_safe_offsets(&consumer, &cfg.kafka_topic, &window_mgr);
-                        }
-                    }
-                }
+            entry = entries.recv() => match entry {
+                Some(entry) => pipeline.handle_entry(entry, &mut window_mgr).await,
+                None => break true,
             }
         }
+    };
+
+    info!("flushing open windows before shutdown");
+    pipeline.persist_and_ack(window_mgr.flush_all()).await;
+    pipeline.acker.shutdown().await;
+
+    if reader_stopped {
+        error!("redis reader task stopped unexpectedly");
+        std::process::exit(1);
     }
 }
 

@@ -5,7 +5,7 @@ use std::{
 
 use uuid::Uuid;
 
-use crate::packet::PacketHeader;
+use crate::{packet::PacketHeader, redis_stream::EntryId};
 
 pub const WINDOW_SECONDS: i64 = 6;
 
@@ -13,8 +13,7 @@ pub const WINDOW_SECONDS: i64 = 6;
 #[derive(Debug, Clone)]
 pub struct BufferedChunk {
     pub webm_bytes: Vec<u8>,
-    pub kafka_partition: i32,
-    pub kafka_offset: i64,
+    pub entry_id: EntryId,
 }
 
 /// A closed 6-second (or short) window ready to be remuxed, uploaded, and indexed.
@@ -49,14 +48,14 @@ struct StreamState {
     need_discontinuity_next: bool,
 }
 
-/// Outcome of feeding a Kafka packet into the window manager.
+/// Outcome of feeding a packet into the window manager.
 #[derive(Debug, Default)]
 pub struct IngestOutcome {
     pub closed: Vec<ClosedWindow>,
     pub dropped_late: bool,
 }
 
-/// Manages per-stream open 6-second windows in memory and tracks Kafka offsets safely.
+/// Manages per-stream open 6-second windows in memory.
 pub struct WindowManager {
     streams: HashMap<Uuid, StreamState>,
     idle_timeout: Duration,
@@ -80,8 +79,7 @@ impl WindowManager {
         &mut self,
         header: PacketHeader,
         webm_bytes: Vec<u8>,
-        kafka_partition: i32,
-        kafka_offset: i64,
+        entry_id: EntryId,
         now: Instant,
     ) -> IngestOutcome {
         let mut outcome = IngestOutcome::default();
@@ -115,8 +113,7 @@ impl WindowManager {
                 open.last_activity = now;
                 open.chunks.push(BufferedChunk {
                     webm_bytes,
-                    kafka_partition,
-                    kafka_offset,
+                    entry_id,
                 });
 
                 let window_end_reached =
@@ -150,8 +147,7 @@ impl WindowManager {
             last_seq: header.session_seq,
             chunks: vec![BufferedChunk {
                 webm_bytes,
-                kafka_partition,
-                kafka_offset,
+                entry_id,
             }],
             last_activity: now,
             discontinuity,
@@ -195,21 +191,6 @@ impl WindowManager {
         }
         closed
     }
-
-    /// Returns the lowest Kafka offset still held in an open window per partition.
-    pub fn min_open_offsets(&self) -> HashMap<i32, i64> {
-        let mut mins: HashMap<i32, i64> = HashMap::new();
-        for state in self.streams.values() {
-            if let Some(open) = &state.open_window {
-                for chunk in &open.chunks {
-                    mins.entry(chunk.kafka_partition)
-                        .and_modify(|m| *m = (*m).min(chunk.kafka_offset))
-                        .or_insert(chunk.kafka_offset);
-                }
-            }
-        }
-        mins
-    }
 }
 
 fn into_closed(stream_id: Uuid, open: OpenWindow) -> ClosedWindow {
@@ -246,10 +227,10 @@ mod tests {
         let now = Instant::now();
 
         for i in 0..5 {
-            let out = mgr.ingest(pkt(s, sess, i, 1_764_064_800 + i as i64), vec![1], 0, i as i64, now);
+            let out = mgr.ingest(pkt(s, sess, i, 1_764_064_800 + i as i64), vec![1], EntryId::new(1, i), now);
             assert!(out.closed.is_empty());
         }
-        let out = mgr.ingest(pkt(s, sess, 5, 1_764_064_805), vec![1], 0, 5, now);
+        let out = mgr.ingest(pkt(s, sess, 5, 1_764_064_805), vec![1], EntryId::new(1, 5), now);
         assert_eq!(out.closed.len(), 1);
         assert_eq!(out.closed[0].chunks.len(), 6);
         assert!(out.closed[0].is_first_in_session);
@@ -263,9 +244,9 @@ mod tests {
         let sess = Uuid::from_bytes([0x44; 16]);
         let t0 = Instant::now();
 
-        mgr.ingest(pkt(s, sess, 0, 1_764_064_800), vec![1], 0, 0, t0);
+        mgr.ingest(pkt(s, sess, 0, 1_764_064_800), vec![1], EntryId::new(1, 0), t0);
         // Seq gap: jumps from 0 to 2
-        let out = mgr.ingest(pkt(s, sess, 2, 1_764_064_802), vec![1], 0, 1, t0);
+        let out = mgr.ingest(pkt(s, sess, 2, 1_764_064_802), vec![1], EntryId::new(1, 1), t0);
         assert_eq!(out.closed.len(), 1);
         assert!(!out.closed[0].discontinuity);
 
@@ -275,7 +256,7 @@ mod tests {
         assert!(idle_closed[0].discontinuity);
 
         // Next chunk after idle timeout also gets discontinuity=true
-        let out2 = mgr.ingest(pkt(s, sess, 3, 1_764_064_805), vec![1], 0, 2, t0 + Duration::from_secs(3));
+        let out2 = mgr.ingest(pkt(s, sess, 3, 1_764_064_805), vec![1], EntryId::new(1, 2), t0 + Duration::from_secs(3));
         assert_eq!(out2.closed.len(), 1);
         assert!(out2.closed[0].discontinuity);
     }

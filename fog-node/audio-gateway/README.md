@@ -9,9 +9,10 @@ Stateless HTTP/WebSocket ingest gateway for streamer audio chunks.
 - No session registry, sequence tracking, or chunk buffering/reordering is performed here.
 - No WebM/Opus transcoding or segmenting happens in the gateway.
 - Each binary WebSocket frame on `/audio/ingest` is validated independently for the 56-byte
-  header and non-empty WebM payload, then immediately published as-is to Kafka (`audio-streams`
-  topic) keyed by `streamer_id` (16-byte UUID).
-- Downstream Kafka consumers handle ordering, deduplication, and stream assembly.
+  header and non-empty WebM payload, then immediately appended as-is to a Redis Stream
+  (`audio-streams`): one entry per frame, with a single `packet` field holding the raw bytes.
+  The `streamer_id` is the first 16 bytes of the packet.
+- Downstream consumers handle ordering, deduplication, and stream assembly.
 - Because no state is retained locally, any gateway instance can serve any connection or reconnect,
   allowing horizontal scaling behind a TLS-terminating reverse proxy or load balancer.
 
@@ -25,5 +26,8 @@ Stateless HTTP/WebSocket ingest gateway for streamer audio chunks.
 ## Configuration
 
 - `LISTEN_ADDR`: Socket address to bind (default: `0.0.0.0:4444`).
-- `KAFKA_BROKERS`: Comma-separated Kafka bootstrap servers (default: `localhost:9092`).
-- `KAFKA_TOPIC`: Target Kafka topic (default: `audio-streams`).
+- `REDIS_HOST`: Redis host (default: `localhost`).
+- `REDIS_PORT`: Redis port (default: `6379`).
+- `REDIS_PASSWORD`: Redis password (default: none).
+- `REDIS_DB`: Redis database number (default: `0`).
+- `REDIS_STREAM`: Target Redis Stream (default: `audio-streams`).

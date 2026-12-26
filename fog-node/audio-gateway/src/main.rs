@@ -1,6 +1,7 @@
 mod packet;
+mod redis_stream;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::net::SocketAddr;
 
 use axum::{
     Router,
@@ -13,26 +14,26 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use rdkafka::{
-    config::ClientConfig,
-    producer::{FutureProducer, FutureRecord},
-};
 use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema, ToResponse};
 use utoipa_swagger_ui::{Config, SwaggerUi};
 use serde::Serialize;
 use std::sync::LazyLock;
 use crate::packet::PacketHeader;
-
-const KAFKA_CONN_TIMEOUT_MS: &str = "5000";
-const KAFKA_CONN_BACKOFF_MS: &str = "500";
-const KAFKA_CONN_BACKOFF_MAX_MS: &str = "10000";
+use crate::redis_stream::{RedisConfig, StreamPublisher};
 
 const DEFAULT_API_PORT: &str = "8080";
 const ENV_API_PORT: &str = "API_PORT";
-const DEFAULT_KAFKA_BROKERS: &str = "localhost:9092";
-const DEFAULT_KAFKA_TOPIC: &str = "audio-streams";
-const KAFKA_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_REDIS_HOST: &str = "localhost";
+const DEFAULT_REDIS_PORT: &str = "6379";
+const DEFAULT_REDIS_DB: &str = "0";
+const DEFAULT_REDIS_STREAM: &str = "audio-streams";
+
+const ENV_REDIS_HOST: &str = "REDIS_HOST";
+const ENV_REDIS_PORT: &str = "REDIS_PORT";
+const ENV_REDIS_PASSWORD: &str = "REDIS_PASSWORD";
+const ENV_REDIS_DB: &str = "REDIS_DB";
+const ENV_REDIS_STREAM: &str = "REDIS_STREAM";
 
 pub static API_PORT: LazyLock<u16> = LazyLock::new(|| {
     std::env::var(ENV_API_PORT)
@@ -43,8 +44,7 @@ pub static API_PORT: LazyLock<u16> = LazyLock::new(|| {
 
 #[derive(Clone)]
 struct AppState {
-    producer: FutureProducer,
-    topic: Arc<str>,
+    publisher: StreamPublisher,
 }
 
 #[derive(Serialize, ToResponse, ToSchema)]
@@ -62,6 +62,10 @@ impl MsgResponse {
 
 
 
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -72,24 +76,22 @@ async fn main() {
         .init();
 
 
-    let kafka_brokers =
-        std::env::var("KAFKA_BROKERS").unwrap_or_else(|_| DEFAULT_KAFKA_BROKERS.to_string());
-    let kafka_topic =
-        std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| DEFAULT_KAFKA_TOPIC.to_string());
-
-    let producer: FutureProducer = ClientConfig::new()
-        .set("bootstrap.servers", &kafka_brokers)
-        .set("socket.timeout.ms", KAFKA_CONN_TIMEOUT_MS)
-        .set("reconnect.backoff.ms", KAFKA_CONN_BACKOFF_MS)
-        .set("reconnect.backoff.max.ms", KAFKA_CONN_BACKOFF_MAX_MS)
-        .set("message.timeout.ms", KAFKA_CONN_TIMEOUT_MS)
-        .create()
-        .expect("failed to create Kafka producer");
-
-    let state = AppState {
-        producer,
-        topic: Arc::from(kafka_topic.as_str()),
+    let redis_cfg = RedisConfig {
+        host: env_or(ENV_REDIS_HOST, DEFAULT_REDIS_HOST),
+        port: env_or(ENV_REDIS_PORT, DEFAULT_REDIS_PORT)
+            .parse()
+            .expect("REDIS_PORT must be a valid port number"),
+        password: std::env::var(ENV_REDIS_PASSWORD)
+            .ok()
+            .filter(|password| !password.is_empty()),
+        db: env_or(ENV_REDIS_DB, DEFAULT_REDIS_DB)
+            .parse()
+            .expect("REDIS_DB must be a valid database number"),
+        stream: env_or(ENV_REDIS_STREAM, DEFAULT_REDIS_STREAM),
     };
+    let publisher = StreamPublisher::new(&redis_cfg).expect("failed to create Redis publisher");
+
+    let state = AppState { publisher };
 
     let app = build_router(state);
 
@@ -155,7 +157,7 @@ async fn health_check() -> impl IntoResponse {
     ),
     tag = "Audio Ingest",
     summary = "Ingest streamer audio packets",
-    description = "WebSocket endpoint accepting binary frames in `[streamer_id 16 B UUID][session_id 16 B UUID][session_start i64 LE][session_seq u64 LE][start_timestamp i64 LE][WebM bytes]` format and publishing them to Kafka.",
+    description = "WebSocket endpoint accepting binary frames in `[streamer_id 16 B UUID][session_id 16 B UUID][session_start i64 LE][session_seq u64 LE][start_timestamp i64 LE][WebM bytes]` format and publishing them to a Redis Stream.",
 )]
 async fn audio_ingest_ws(
     ws: WebSocketUpgrade,
@@ -190,16 +192,12 @@ async fn handle_ingest_socket(mut socket: WebSocket, state: AppState) {
                     }
                 };
 
-                let record = FutureRecord::to(&state.topic)
-                    .key(header.streamer_id.as_slice())
-                    .payload(payload.as_ref());
-
-                if let Err((err, _)) = state.producer.send(record, KAFKA_DELIVERY_TIMEOUT).await {
-                    error!(%err, seq = header.session_seq, "failed to produce audio packet to kafka");
+                if let Err(err) = state.publisher.publish(&payload).await {
+                    error!(%err, seq = header.session_seq, "failed to append audio packet to redis");
                     let _ = socket
                         .send(Message::Close(Some(CloseFrame {
                             code: close_code::ERROR,
-                            reason: "kafka publish failed".into(),
+                            reason: "redis publish failed".into(),
                         })))
                         .await;
                     break;
