@@ -38,96 +38,76 @@ services:
       retries: 3
       start_period: 10s
 
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.9.11
+  redis:
+    image: redis:8.2.6-bookworm
+    # - AOF: unprocessed audio survives a Redis restart (RDB snapshots are disabled)
+    # - noeviction: when memory is full, new packets are rejected instead of silently
+    #   dropping audio that was not yet persisted
+    command:
+      - redis-server
+      - --requirepass
+      - "${REDIS_PASSWORD}"
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --save
+      - ""
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "127.0.0.1:9094:6379"   # Host-only access, for local development
     environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-      KAFKA_OPTS: "-Dzookeeper.4lw.commands.whitelist=ruok"
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redis-data:/data
     networks:
-      - kafka-net
+      - redis-net
     healthcheck:
-      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep -q imok || exit 1"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 15s
+      start_period: 10s
 
-
-  kafka:
-    image: confluentinc/cp-kafka:7.9.11
-    stop_grace_period: 60s
+  # Debug UI, not started by default: docker compose --profile debug up -d
+  redis-ui:
+    image: redis/redisinsight:3.8.0
+    profiles: ["debug"]
     depends_on:
-      zookeeper:
+      redis:
         condition: service_healthy
     ports:
-      - target: 9094
-        published: 9094
-        protocol: tcp
-        mode: host
+      - "127.0.0.1:4002:5540"
     environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ZOOKEEPER_SESSION_TIMEOUT_MS: 6000
-
-      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9094
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
-  
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
-      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-
-      # 15 minutes of retention
-      KAFKA_LOG_RETENTION_MS: 900000
-      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 60000
+      RI_REDIS_HOST: redis
+      RI_REDIS_PORT: 6379
+      RI_REDIS_PASSWORD: ${REDIS_PASSWORD}
     networks:
-      - kafka-net
-    healthcheck:
-      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
-      interval: 10s
-      timeout: 10s
-      retries: 5
-      start_period: 120s
-
-
-  kafka-ui:
-    image: provectuslabs/kafka-ui:v0.7.2
-    depends_on:
-      kafka:
-        condition: service_healthy
-    ports:
-      - "4002:8080"
-    environment:
-      KAFKA_CLUSTERS_0_NAME: local
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
-      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
-    networks:
-      - kafka-net
-    healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/actuator/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 20s
-
+      - redis-net
 
   audio-gateway:
-    image: audio-gateway:latest
+    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/audio-gateway:latest
     build: ./audio-gateway
     depends_on:
-      kafka:
+      redis:
         condition: service_healthy
     ports:
       - "4003:4003"
     environment:
       API_PORT: 4003
-      KAFKA_BROKERS: kafka:9092
-      KAFKA_TOPIC: audio-streams
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_DB: 0
+      REDIS_STREAM: audio-streams
+      # 15 minutes of retention
+      REDIS_STREAM_RETENTION_MS: 900000
       RUST_LOG: audio_gateway=info
     networks:
-      - kafka-net
+      - redis-net
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:$${API_PORT}/health/check || exit 1"]
       interval: 30s
@@ -136,7 +116,7 @@ services:
       start_period: 10s
 
   core-backend:
-    image: core-backend:latest
+    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/core-backend:latest
     build: ./core-backend
     depends_on:
       postgres:
@@ -158,10 +138,10 @@ services:
       start_period: 10s
 
   audio-disk-saver:
-    image: audio-disk-saver:latest
+    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/audio-disk-saver:latest
     build: ./audio-disk-saver
     depends_on:
-      kafka:
+      redis:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -169,9 +149,14 @@ services:
         condition: service_healthy
     environment:
       API_PORT: 8080
-      KAFKA_BROKERS: kafka:9092
-      KAFKA_TOPIC: audio-streams
-      KAFKA_GROUP_ID: audio-disk-saver
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_DB: 0
+      REDIS_STREAM: audio-streams
+      REDIS_GROUP: audio-disk-saver
+      # Must stay stable across restarts: pending entries are replayed per consumer name
+      REDIS_CONSUMER: audio-disk-saver-1
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       S3_ENDPOINT: http://rustfs:9000
       S3_BUCKET: real-time-streams
@@ -181,7 +166,7 @@ services:
       IDLE_TIMEOUT_MS: 2500
       RUST_LOG: audio_disk_saver=info
     networks:
-      - kafka-net
+      - redis-net
       - db-net
       - s3-net
     healthcheck:
@@ -192,7 +177,7 @@ services:
       start_period: 10s
 
   hls-server:
-    image: hls-server:latest
+    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/hls-server:latest
     build: ./hls-server
     depends_on:
       postgres:
@@ -224,7 +209,7 @@ services:
       start_period: 10s
 
   frontend:
-    image: frontend:latest
+    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/frontend:latest
     build: ./frontend
     depends_on:
       hls-server:
@@ -243,7 +228,7 @@ services:
       start_period: 5s
 
 networks:
-  kafka-net:
+  redis-net:
   db-net:
   s3-net:
   web-net:
@@ -251,3 +236,4 @@ networks:
 volumes:
   db-data:
   s3-data:
+  redis-data:
