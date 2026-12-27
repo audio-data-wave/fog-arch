@@ -1,5 +1,5 @@
 # STAGE 1: BASE (chef)
-FROM rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS chef
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS chef
 
 # Values are set in docker-compose.yml (build.args)
 ARG CARGO_BUILD_JOBS

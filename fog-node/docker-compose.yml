@@ -94,7 +94,7 @@ services:
       - redis-net
 
   audio-gateway:
-    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/audio-gateway:latest
+    image: ${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/audio-gateway:${IMAGE_TAG:?IMAGE_TAG unset}
     build:
       context: ./audio-gateway
       args: *rust-build-args
@@ -123,7 +123,7 @@ services:
       start_period: 10s
 
   core-backend:
-    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/core-backend:latest
+    image: ${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/core-backend:${IMAGE_TAG:?IMAGE_TAG unset}
     build:
       context: ./core-backend
       args: *rust-build-args
@@ -147,7 +147,7 @@ services:
       start_period: 10s
 
   audio-disk-saver:
-    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/audio-disk-saver:latest
+    image: ${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/audio-disk-saver:${IMAGE_TAG:?IMAGE_TAG unset}
     build:
       context: ./audio-disk-saver
       args: *rust-build-args
@@ -188,7 +188,7 @@ services:
       start_period: 10s
 
   hls-server:
-    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/hls-server:latest
+    image: ${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/hls-server:${IMAGE_TAG:?IMAGE_TAG unset}
     build:
       context: ./hls-server
       args: *rust-build-args
@@ -222,7 +222,7 @@ services:
       start_period: 10s
 
   frontend:
-    image: ${IMAGE_REGISTRY_URL:?${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/frontend:latest
+    image: ${IMAGE_REGISTRY_URL:?IMAGE_REGISTRY_URL unset}/frontend:${IMAGE_TAG:?IMAGE_TAG unset}
     build: ./frontend
     depends_on:
       hls-server:
